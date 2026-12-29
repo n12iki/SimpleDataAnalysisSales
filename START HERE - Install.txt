@@ -1,0 +1,95 @@
+=====================================================================
+   SALES ANALYSIS  -  INSTALLATION GUIDE
+=====================================================================
+
+You only have to do this ONCE. It works on a brand-new computer: the
+installer sets up everything the app needs, including Docker and the
+virtual machine it uses. Nothing else (no Python, no extra programs)
+is installed on your computer - the app carries what it needs inside
+Docker.
+
+BEFORE YOU START
+  1. UNZIP this folder first. (Windows: right-click the ZIP file and
+     choose "Extract All...". Mac: double-click the ZIP.) Do not run
+     anything from inside the ZIP.
+  2. Be connected to the internet. The installation downloads about
+     3-5 GB and takes 20-40 minutes.
+  3. Have about 15 GB of free disk space.
+  4. You need an administrator account on the computer (the one you
+     normally use is usually fine).
+
+---------------------------------------------------------------------
+ WINDOWS 10 / 11
+---------------------------------------------------------------------
+  1. Double-click   Install-Windows.bat
+  2. If a blue box says "Windows protected your PC": click "More info",
+     then "Run anyway".
+  3. When Windows asks "Do you want to allow this app to make changes?"
+     click YES.
+  4. Press ENTER when the window asks you to, then wait. Your computer
+     may need to restart ONCE. After the restart the installer opens
+     again by itself (click YES again) and carries on. If it does not
+     appear, just double-click Install-Windows.bat again.
+  5. When you see "ALL DONE", the app opens in your browser.
+
+---------------------------------------------------------------------
+ MAC
+---------------------------------------------------------------------
+  1. Right-click (or Control-click)   Install-Mac.command   and choose
+     "Open", then click "Open" again in the box that appears.
+     (A normal double-click can be blocked by the Mac the first time.)
+  2. A Terminal window opens. Press ENTER when it asks you to.
+  3. When it asks for your password, type it and press ENTER. Nothing
+     shows on screen while you type - that is normal.
+  4. Wait. When you see "ALL DONE", the app opens in your browser.
+
+  If the Mac says the file "cannot be opened" or "permission denied":
+  open Terminal (press Command+Space, type Terminal, press ENTER), type
+      bash
+  then a space, drag Install-Mac.command into the Terminal window, and
+  press ENTER.
+
+---------------------------------------------------------------------
+ LINUX  (Ubuntu, Debian, Fedora, Mint, ...)
+---------------------------------------------------------------------
+  1. Open the folder in your file manager, right-click an empty spot and
+     choose "Open in Terminal".
+  2. Type this and press ENTER:
+         bash Install-Linux.sh
+  3. Type your password if asked (nothing shows while you type).
+  4. Wait. When you see "ALL DONE", the app opens in your browser.
+
+---------------------------------------------------------------------
+ AFTER THE INSTALLATION
+---------------------------------------------------------------------
+  * Copy your Excel file into the folder called   data   (the installer
+    opens it for you). In the app click "Browse..." and pick the file.
+  * Your results are saved in the folder called   exports   and stay
+    there after you close the app.
+  * To start the app again later:
+        Windows : double-click "Sales Analysis" on your Desktop
+                  (or "Launch Sales Analysis.bat" in this folder)
+        Mac     : double-click "Sales Analysis" on your Desktop
+                  (or "Launch Sales Analysis.command" in this folder)
+        Linux   : open "Sales Analysis" from your applications menu
+                  (or run   bash launch.sh   in this folder)
+  * Closing the dashboard window stops the app.
+  * Do not move or rename this folder after installing. If you do,
+    simply run the installer again.
+
+---------------------------------------------------------------------
+ IF SOMETHING GOES WRONG
+---------------------------------------------------------------------
+  * Just run the installer again. It skips what is already done and
+    continues where it stopped.
+  * The window shows what went wrong in plain words. A detailed log is
+    saved in the folder called   logs   (install-windows.log,
+    install-mac.log or install-linux.log) - send it to whoever supports
+    you.
+  * Windows only: "virtualization" must be switched on in the computer's
+    BIOS/UEFI settings. Almost all computers have it on already. If the
+    installer says it is off: restart, press F2 / F10 / DEL while it
+    starts, and switch on "Virtualization", "Intel VT-x" or "AMD-V".
+  * Docker Desktop is free for personal use, education and small
+    businesses (fewer than 250 employees and under 10 million USD
+    revenue). Larger companies need a paid Docker subscription.

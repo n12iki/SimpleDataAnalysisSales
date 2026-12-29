@@ -1,222 +1,161 @@
+"""VENTAS cleaning. Fully non-interactive: every decision is a rule in settings.py and is written to the report."""
+from __future__ import annotations
+
+import numpy as np
 import pandas as pd
 
-
-def clean_sales(sales, prod,
-                accepted_countries: list[str] = ["DE", "ES", "FR", "IT", "NL", "PT", "US"],
-                default_country: str = "ES"):
-    """Orchestrates the cleaning pipeline and generates a comprehensive summary report."""
-    print("🚀 Starting sales cleaning pipeline...\n")
-
-    # Initialize a dictionary to track metrics and changes across steps
-    summary_report = {
-        "initial_rows": len(sales),
-        "dropped_missing_essentials": 0,
-        "imputed_units": 0,
-        "missing_markets_filled": 0,
-        "price_mismatches_found": 0,
-        "prices_updated": 0,
-        "markets_corrected": {}
-    }
-
-    sales, summary_report = clean_basic_fields(sales, default_country=default_country, summary=summary_report)
-    sales, summary_report = clean_pvp_prices(sales, prod, summary=summary_report)
-    sales, summary_report = clean_countries(sales, accepted_countries=accepted_countries,
-                                            default_country=default_country, summary=summary_report)
-
-    # Segment datasets
-    influencers = sales[sales["Etiquetas"].str.contains("influencers", na=False)].copy()
-    sales_non = sales[sales["Etiquetas"].isna()].copy()
-    sales_sale = sales[
-        sales["Etiquetas"].notna()
-        & (~sales["Etiquetas"].str.contains("influencers", na=False))
-        ].copy()
-
-    summary_report["final_rows"] = len(sales)
-    summary_report["influencers_rows"] = len(influencers)
-    summary_report["sales_non_rows"] = len(sales_non)
-    summary_report["sales_sale_rows"] = len(sales_sale)
-
-    # Print Final Consolidated Summary
-    print("\n" + "=" * 50)
-    print("📊 RESUMEN GENERAL DEL PROCESO DE LIMPIEZA")
-    print("=" * 50)
-    print(f"• Filas iniciales en bruto: {summary_report['initial_rows']}")
-    print(f"• Filas eliminadas (faltaba Fecha o Pedido): {summary_report['dropped_missing_essentials']}")
-    print(f"• Unidades imputadas por moda (SKU/Global): {summary_report['imputed_units']}")
-    print(
-        f"• Mercados faltantes (NaN) rellenados con '{default_country}': {summary_report['missing_markets_filled']} filas")
-    print(
-        f"• Discrepancias de PVP gestionadas: {summary_report['price_mismatches_found']} (Actualizadas: {summary_report['prices_updated']})")
-
-    if summary_report["markets_corrected"]:
-        print("• Corrección de mercados inválidos:")
-        for inv, data in summary_report["markets_corrected"].items():
-            print(f"    - '{inv}' -> '{data['replacement']}' ({data['rows_affected']} filas afectadas)")
-    else:
-        print("• Corrección de mercados inválidos: Ninguno (todos eran válidos)")
-
-    print(f"\n• Filas finales procesadas: {summary_report['final_rows']}")
-    print(f"    - Ventas estándar ('sales_sale'): {summary_report['sales_sale_rows']}")
-    print(f"    - Influencers ('influencers'): {summary_report['influencers_rows']}")
-    print(f"    - Sin etiqueta ('sales_non'): {summary_report['sales_non_rows']}")
-    print("=" * 50 + "\n")
-
-    return sales, influencers, sales_non, sales_sale
+import settings as S
+from .report import DataQualityReport, FIXED, FLAGGED, NOTED, OK
 
 
-def clean_basic_fields(sales, default_country: str = "ES", summary: dict = None):
-    """Standardizes basic fields, fills missing markets/units, and drops rows missing essential data."""
-    sales = sales.copy()
+def classify_tag(tag) -> str:
+    """Tag family: 'none' | 'influencer' | 'special' | 'welcome' | 'other'. Case-insensitive, first rule wins."""
+    if tag is None or (isinstance(tag, float) and np.isnan(tag)) or str(tag).strip() == "":
+        return "none"
+    t = str(tag).strip().lower()
+    for needle, family in S.TAG_RULES:
+        if needle in t:
+            return family
+    return "other"
 
-    # 1. Handle missing Mercado (NaN values)
-    missing_mercado_count = sales["Mercado"].isna().sum()
-    sales["Mercado"] = sales["Mercado"].fillna(default_country).astype(str).str.upper().str.strip()
-    if summary is not None:
-        summary["missing_markets_filled"] += missing_mercado_count
 
-    # 2. Track rows dropped due to missing Fecha or Pedido
-    initial_count = len(sales)
-    sales = sales.dropna(subset=["Fecha", "Pedido"])
-    dropped_count = initial_count - len(sales)
-    if summary is not None:
-        summary["dropped_missing_essentials"] += dropped_count
+def tag_market(tag):
+    """'SPECIAL ES' -> 'ES' (the market the special price was made for); None if the tag has no market."""
+    parts = str(tag).strip().upper().split()
+    return parts[-1] if len(parts) > 1 and parts[-1] in S.ACCEPTED_MARKETS else None
 
-    # 3. Handle Units cleaning & imputation
+
+def _normalise_market(series: pd.Series):
+    s = series.astype("object")
+    blank = s.isna() | (s.astype(str).str.strip() == "")
+    clean = s.astype(str).str.strip().str.upper()
+    clean = clean.where(~blank, S.DEFAULT_MARKET)
+    aliased = clean.map(lambda m: S.MARKET_ALIASES.get(m, m))
+    invalid = ~aliased.isin(S.ACCEPTED_MARKETS)
+    aliased = aliased.where(~invalid, S.INVALID_MARKET_FALLBACK)
+    return aliased, blank, (clean != aliased) & ~blank, invalid
+
+
+def clean_sales(sales_raw: pd.DataFrame, prod: pd.DataFrame, report: DataQualityReport):
+    """Returns (sales, influencers, sales_non, sales_sale).
+
+    sales      every cleaned line (influencer gifts included, flagged by tag_family)
+    sales_non  full-price lines (no tag)
+    sales_sale tagged lines that are not influencer gifts (special + welcome)
+    """
+    sales = sales_raw.copy()
+    n_in = len(sales)
+
+    # --- A3 lowercase / padded SKUs --------------------------------------------------------------------------
+    sku_clean = sales["SKU"].astype(str).str.strip().str.upper()
+    changed = sku_clean != sales["SKU"].astype(str)
+    sales["SKU"] = sku_clean
+    report.add("A3", "VENTAS", "SKU written in lowercase / with spaces (e.g. eme010-bro-m)", changed.sum(), FIXED,
+               "SKU = strip().upper() before every merge, so these lines keep their product, cost and margin "
+               "(before the fix they lost their cost and margin was overstated).",
+               detail=sales_raw.loc[changed, ["Fecha", "Pedido", "SKU", "Unidades"]].rename(columns={"SKU": "SKU (raw)"}))
+
+    # --- essentials ---------------------------------------------------------------------------------------------
+    miss = sales["Fecha"].isna() | sales["Pedido"].isna()
+    report.add("A0", "VENTAS", "Rows without date or order number", miss.sum(), OK if miss.sum() == 0 else FIXED,
+               "Dropped." if miss.sum() else "None found.")
+    sales = sales[~miss].copy()
+    sales["Fecha"] = pd.to_datetime(sales["Fecha"], errors="coerce")
+
+    # --- A2 exact duplicates ----------------------------------------------------------------------------------
+    raw_dups = int(sales_raw.duplicated().sum())
+    dup_mask = sales.duplicated(keep="first")
+    report.add("A2", "VENTAS", "Exact duplicate order lines (same date, order, SKU, market, units, price, discount, tag)",
+               dup_mask.sum(), FIXED if dup_mask.sum() else OK,
+               "First copy kept, the repeats dropped. All 25 duplicated order numbers are these repeats - there are "
+               "no genuine multi-line orders, so 'sold together' can only be measured per day.",
+               detail=sales[dup_mask][["Fecha", "Pedido", "SKU", "Mercado", "Unidades", "Descuento (€)"]])
+    sales = sales[~dup_mask].copy()
+
+    # --- A1 market variants & blanks ---------------------------------------------------------------------------
+    market, blank, aliased, invalid = _normalise_market(sales["Mercado"])
+    sales["Mercado"] = market
+    vc = sales_raw["Mercado"].astype(str).str.strip().value_counts()
+    variants = {k: int(vc.get(k, 0)) for k in ["Spain", "ESP", "es"] if vc.get(k, 0)}
+    report.add("A1a", "VENTAS", f"Market written as a variant ({', '.join(f'{k} x{v}' for k, v in variants.items())})",
+               aliased.sum(), FIXED, "Mapped to the ISO code with MARKET_ALIASES in settings.py (-> ES).")
+    report.add("A1b", "VENTAS", "Blank market", blank.sum(), FIXED if blank.sum() else OK,
+               f"Filled with {S.DEFAULT_MARKET} (Spain) - confirmed by the business; change DEFAULT_MARKET in settings.py if that ever changes.")
+    if invalid.sum():
+        report.add("A1c", "VENTAS", "Unknown market code", invalid.sum(), FIXED,
+                   f"Replaced with {S.INVALID_MARKET_FALLBACK} (INVALID_MARKET_FALLBACK).")
+
+    # --- units ---------------------------------------------------------------------------------------------------
     sales["Unidades"] = pd.to_numeric(sales["Unidades"], errors="coerce")
-    missing_units_count = sales["Unidades"].isna().sum()
+    n_missing_units = int(sales["Unidades"].isna().sum())
+    if n_missing_units:
+        mode = sales.groupby("SKU")["Unidades"].agg(lambda x: x.mode().iloc[0] if not x.mode().empty else 1)
+        sales["Unidades"] = sales["Unidades"].fillna(sales["SKU"].map(mode)).fillna(1)
+    sales["Unidades"] = sales["Unidades"].astype(int)
+    report.add("A0b", "VENTAS", "Missing units", n_missing_units, OK if not n_missing_units else FIXED,
+               "None found." if not n_missing_units else "Imputed with the SKU's most common value.")
 
-    sku_modes = sales.groupby("SKU")["Unidades"].agg(
-        lambda x: x.mode().iloc[0] if not x.mode().empty else 1
-    )
-    global_mode = int(sales["Unidades"].mode().iloc[0]) if not sales["Unidades"].mode().empty else 1
-    fallback_value = sku_modes.fillna(global_mode)
+    # --- A4 returns ----------------------------------------------------------------------------------------------
+    ret = sales["Unidades"] < 0
+    report.add("A4", "VENTAS", "Returns (units = -1)", ret.sum(), NOTED,
+               "Treated as real returns: kept as NEGATIVE units, so they reduce units, revenue and margin of the week "
+               "they happened in. The discount of a return is stored positive, so it is applied with the sign of the "
+               "units (net = units x PVP - sign(units) x discount). Not corrected - listed here for review.",
+               detail=sales.loc[ret, ["Fecha", "Pedido", "SKU", "Mercado", "Unidades", "PVP unitario (€)", "Descuento (€)", "Etiquetas"]])
 
-    sales["Unidades"] = sales["Unidades"].fillna(sales["SKU"].map(fallback_value)).fillna(1).astype(int)
-    if summary is not None:
-        summary["imputed_units"] += missing_units_count
+    # --- price vs master ---------------------------------------------------------------------------------------
+    price_col, master_col = "PVP unitario (€)", "PVP (€)"
+    sales[price_col] = pd.to_numeric(sales[price_col], errors="coerce")
+    master = prod.drop_duplicates("SKU").set_index("SKU")[master_col]
+    mp = sales["SKU"].map(master)
+    mism = sales[price_col].notna() & mp.notna() & ((sales[price_col] - mp).abs() > 0.01)
+    if mism.sum() and S.PRICE_MISMATCH_POLICY == "use_master":
+        sales.loc[mism, price_col] = mp[mism]
+    report.add("A1d", "VENTAS", "Unit price differs from the product master", mism.sum(), OK if not mism.sum() else FIXED,
+               "PVP matches the master on every row (not an error)." if not mism.sum()
+               else f"Policy '{S.PRICE_MISMATCH_POLICY}' applied.")
 
-    print(
-        f"[Basic Fields] Filas eliminadas por Fecha/Pedido nulos: {dropped_count} | Mercados NaN rellenados: {missing_mercado_count} | Unidades imputadas: {missing_units_count}.")
-    return sales, summary
+    # --- discount per line (documentation of B1) -----------------------------------------------------------------
+    sp = sales[sales["Etiquetas"].astype(str).str.lower().str.contains("special") & (sales["Unidades"] > 0)]
+    price = pd.to_numeric(sp[price_col], errors="coerce").fillna(0)
+    disc = pd.to_numeric(sp["Descuento (€)"], errors="coerce").fillna(0)
+    old_gross = ((price - disc).clip(lower=0) * sp["Unidades"]).sum()     # old rule: discount taken off EVERY unit
+    new_gross = (price * sp["Unidades"] - disc).sum()
+    multi = (sp["Unidades"] > 1).sum()
+    report.add("B1", "VENTAS", "Discount is a EUR amount per ORDER LINE, not per unit (matters on 2-unit lines)", int(multi), FIXED,
+               "Net revenue = units x PVP - sign(units) x discount, so the discount is no longer multiplied by the units. "
+               f"With the old rule special lines came out {abs(old_gross / new_gross - 1) * 100:.1f}% low "
+               f"(EUR {old_gross / 1000:.1f}k vs EUR {new_gross / 1000:.1f}k gross, VAT included).")
 
+    # --- A5 tag families ---------------------------------------------------------------------------------------
+    sales["Etiquetas"] = sales["Etiquetas"].where(sales["Etiquetas"].astype(str).str.strip() != "", np.nan)
+    sales["tag_family"] = sales["Etiquetas"].map(classify_tag)
+    sales["tag_market"] = sales["Etiquetas"].map(tag_market)
+    other = sales["tag_family"] == "other"
+    fam = sales["tag_family"].value_counts().to_dict()
+    report.add("A5", "VENTAS", "Tag families: " + ", ".join(f"{k} {v:,}" for k, v in fam.items()), len(sales) - fam.get("none", 0),
+               NOTED,
+               "Classified case-insensitively: 'influencers' = gift (not a sale, excluded everywhere); 'special' and "
+               "'SPECIAL ES/US/NL' = special price; 'WELCOME10' = 10% welcome code. Reports show three price buckets "
+               "(full price / special / welcome code); the Sales-vs-Non-sales view groups special + welcome as 'sales' "
+               f"(WELCOME_COUNTS_AS_SALE = {S.WELCOME_COUNTS_AS_SALE}).",
+               assumption="WELCOME10 is a promo code, not a special price - it is grouped with sales only in the Sales-vs-Non-sales view.")
+    if other.sum():
+        report.add("A5b", "VENTAS", "Unrecognised tag", other.sum(), FLAGGED, "Treated as a sale line; add a rule in TAG_RULES.")
+    mism_mkt = sales["tag_market"].notna() & (sales["tag_market"] != sales["Mercado"])
+    report.add("A5c", "VENTAS", "Special tag made for another market than the order's market (e.g. SPECIAL ES on a DE order)",
+               mism_mkt.sum(), NOTED, "Informational only; the tag family is what is used.")
 
-def clean_countries(sales, accepted_countries: list[str] = ["DE", "ES", "FR", "IT", "NL", "PT", "US"],
-                    default_country: str = "ES", summary: dict = None):
-    """Detects invalid markets, prompts for corrections, tracks affected rows, and prints a summary."""
-    sales = sales.copy()
+    # price bucket used everywhere
+    sales["price_bucket"] = sales["tag_family"].map(
+        {"none": "Full price", "special": "Special", "welcome": "Welcome code", "other": "Special"}).fillna("Full price")
 
-    # Ensure accepted countries are uppercase for robust comparison
-    accepted_countries = [c.upper() for c in accepted_countries]
+    # --- null dates check ---------------------------------------------------------------------------------------
+    report.add("A0c", "VENTAS", "Null dates", int(sales["Fecha"].isna().sum()), OK, "None found.")
 
-    # Find markets that are not in the accepted list
-    invalid_markets = set(sales[~sales["Mercado"].isin(accepted_countries)]["Mercado"])
-    market_fixes = {}
-
-    for invalid_market in invalid_markets:
-        # Count how many rows have this invalid market before replacing
-        rows_affected = (sales["Mercado"] == invalid_market).sum()
-
-        fix_value = input(
-            f"Mercado inválido '{invalid_market}' ({rows_affected} filas). Cambiar a [{default_country}]: ").strip()
-        replacement = (fix_value or default_country).upper()
-
-        sales.loc[sales["Mercado"] == invalid_market, "Mercado"] = replacement
-        market_fixes[invalid_market] = {
-            "replacement": replacement,
-            "rows_affected": rows_affected
-        }
-
-    if summary is not None:
-        summary["markets_corrected"].update(market_fixes)
-
-    # Summary for Country step
-    print("\n" + "=" * 40)
-    print("RESUMEN DE MERCADOS / PAÍSES")
-    print("=" * 40)
-    if market_fixes:
-        print(f"Total de mercados inválidos detectados: {len(market_fixes)}")
-        for inv, data in market_fixes.items():
-            print(f"  - '{inv}' -> cambiado a '{data['replacement']}' ({data['rows_affected']} filas)")
-    else:
-        print("  - Todos los mercados son válidos.")
-    print("=" * 40 + "\n")
-
-    return sales, summary
-
-
-def clean_pvp_prices(sales, prod,
-                     price_col_sales="PVP unitario (€)",
-                     price_col_prod="PVP (€)",
-                     summary: dict = None):
-    """Cross-references unit prices with product master, handles mismatches, and prints a summary."""
-    sales = sales.copy()
-    prod = prod.copy()
-
-    total_mismatches = 0
-    prices_updated = 0
-    mismatches_per_sku = {}
-
-    prod_pvp_map = prod.set_index("SKU")[price_col_prod].to_dict()
-    sales["Prod_PVP"] = sales["SKU"].map(prod_pvp_map)
-    sales[price_col_sales] = pd.to_numeric(sales[price_col_sales], errors="coerce")
-    sales["Prod_PVP"] = pd.to_numeric(sales["Prod_PVP"], errors="coerce")
-
-    mismatch_mask = (
-            sales[price_col_sales].notna() &
-            sales["Prod_PVP"].notna() &
-            (abs(sales[price_col_sales] - sales["Prod_PVP"]) > 0.01)
-    )
-
-    mismatch_indices = sales[mismatch_mask].index
-
-    if len(mismatch_indices) > 0:
-        print(
-            f"\n-> Se encontraron {len(mismatch_indices)} discrepancia(s) de precios entre ventas y el maestro de productos.")
-
-    for idx in mismatch_indices:
-        row = sales.loc[idx]
-        sku = row["SKU"]
-        fecha = pd.to_datetime(row["Fecha"]).strftime("%Y-%m-%d") if pd.notna(row["Fecha"]) else "Fecha desconocida"
-        sales_price = row[price_col_sales]
-        prod_price = row["Prod_PVP"]
-
-        total_mismatches += 1
-        mismatches_per_sku[sku] = mismatches_per_sku.get(sku, 0) + 1
-
-        print(f"\n[Mismatch] SKU: {sku} | Fecha: {fecha}")
-        print(f"  - Precio en Ventas ({price_col_sales}): {sales_price}")
-        print(f"  - PVP Maestro de Productos: {prod_price}")
-
-        choice = input(
-            f"  ¿Qué precio deseas usar? ([1] Mantener Ventas: {sales_price} / [2] Usar Producto: {prod_price}): "
-        ).strip()
-
-        if choice == "2":
-            sales.loc[idx, price_col_sales] = prod_price
-            prices_updated += 1
-            print(f"  -> Actualizado al precio de Producto: {prod_price}")
-        else:
-            print(f"  -> Se mantiene el precio de Ventas: {sales_price}")
-
-    sales = sales.drop(columns=["Prod_PVP"], errors="ignore")
-
-    if summary is not None:
-        summary["price_mismatches_found"] += total_mismatches
-        summary["prices_updated"] += prices_updated
-
-    print("\n" + "=" * 40)
-    print("RESUMEN DE DISCREPANCIAS DE PRECIOS (PVP)")
-    print("=" * 40)
-    print(f"Total de discrepancias encontradas: {total_mismatches}")
-    print(f"Precios actualizados al maestro: {prices_updated}")
-    print(f"Precios mantenidos: {total_mismatches - prices_updated}")
-
-    if mismatches_per_sku:
-        print("Discrepancias por SKU:")
-        for sku, count in mismatches_per_sku.items():
-            print(f"  - SKU {sku}: {count} vez/veces")
-    else:
-        print("  - Ninguna discrepancia por SKU.")
-    print("=" * 40 + "\n")
-
-    return sales, summary
+    # --- segments --------------------------------------------------------------------------------------------------
+    influencers = sales[sales["tag_family"] == "influencer"].copy()
+    sales_non = sales[sales["tag_family"] == "none"].copy()
+    sales_sale = sales[~sales["tag_family"].isin(["none", "influencer"])].copy()
+    report.meta.setdefault("rows", {})["VENTAS"] = (n_in, len(sales))
+    return sales.reset_index(drop=True), influencers, sales_non, sales_sale

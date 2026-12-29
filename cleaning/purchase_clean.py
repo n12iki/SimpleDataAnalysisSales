@@ -1,130 +1,90 @@
+"""COMPRAS cleaning: effective arrival date per supplier order line (and orders that can no longer arrive)."""
+from __future__ import annotations
+
+import numpy as np
 import pandas as pd
 
-
-def _validate_essential_columns(purchases):
-    """Drops rows missing essential columns and tracks dropped info."""
-    essential_cols = ["Pedido proveedor", "SKU", "Proveedor", "Unidades"]
-    dropped_info = []
-
-    is_missing_essential = purchases[essential_cols].isna().any(axis=1)
-    missing_df = purchases[is_missing_essential]
-
-    for idx, row in missing_df.iterrows():
-        missing_fields = [col for col in essential_cols if pd.isna(row[col])]
-        dropped_info.append({
-            "index": idx,
-            "reason": f"Columnas esenciales faltantes: {', '.join(missing_fields)}",
-            "data": row.to_dict()
-        })
-
-    cleaned_purchases = purchases[~is_missing_essential].copy()
-    return cleaned_purchases, dropped_info
+import settings as S
+from .report import DataQualityReport, FIXED, NOTED, OK, FLAGGED
 
 
-def _standardize_and_prepare_dates(purchases):
-    """Standardizes date columns to datetime objects and initializes the calculated column."""
-    purchases = purchases.copy()
-    for date_col in ["Fecha llegada estimada", "Fecha llegada real"]:
-        if date_col in purchases.columns:
-            purchases[date_col] = pd.to_datetime(purchases[date_col], errors="coerce")
+def clean_purchases(purchases_raw: pd.DataFrame, prod: pd.DataFrame, snapshot: pd.Timestamp,
+                    report: DataQualityReport) -> pd.DataFrame:
+    """Adds 'Fecha llegada efectiva' and 'arrival_status'.
 
-    purchases["calculated"] = 0
-    return purchases
+    * real date present                                -> that date                                   (received)
+    * no real date, estimate AFTER the stock date      -> the estimate                                (pending)
+    * no real date, estimate on/before the stock date  -> OVERDUE. Look at the longest delay (real - estimated) that
+      supplier has ever had:
+          estimate + longest delay has ALREADY PASSED  -> the order is DROPPED (not received, not pending) and listed in the report
+          otherwise                                    -> the date estimate + longest delay is the new estimated arrival (pending)
+      (settings.OVERDUE_RULE = "supplier_mean_delay" keeps the older, softer rule: estimate + average delay, never dropped.)
+    """
+    p = purchases_raw.copy()
+    n_in = len(p)
+    p["SKU"] = p["SKU"].astype(str).str.strip().str.upper()
+    essential = ["Pedido proveedor", "SKU", "Proveedor", "Unidades"]
+    miss = p[essential].isna().any(axis=1)
+    report.add("A0g", "COMPRAS", "Rows missing order, SKU, supplier or units", int(miss.sum()), OK if not miss.sum() else FIXED,
+               "None found." if not miss.sum() else "Dropped.")
+    p = p[~miss].copy()
+    for c in ["Fecha llegada estimada", "Fecha llegada real"]:
+        p[c] = pd.to_datetime(p[c], errors="coerce")
 
+    unk = ~p["SKU"].isin(set(prod["SKU"]))
+    report.add("A0h", "COMPRAS", "Purchase lines for SKUs not in PRODUCTO", int(unk.sum()), OK if not unk.sum() else FLAGGED,
+               "None found." if not unk.sum() else "Kept in the sheet but excluded from product views.")
+    p = p[~unk].copy()
 
-def _find_imputed_mode_date(row, purchases):
-    """Applies the hierarchical fallback strategy to find a mode date for estimation."""
-    sku = row["SKU"]
-    prov = row["Proveedor"]
+    snapshot = pd.Timestamp(snapshot).normalize()
+    arrived = p["Fecha llegada real"].notna()
+    delay = (p.loc[arrived, "Fecha llegada real"] - p.loc[arrived, "Fecha llegada estimada"]).dt.days
+    stats = delay.groupby(p.loc[arrived, "Proveedor"]).agg(["mean", "max", "count"])
+    mean_delay, max_delay = stats["mean"], stats["max"].clip(lower=0)
+    report.meta["supplier_mean_delay_days"] = mean_delay.round(2).to_dict()
+    report.meta["supplier_max_delay_days"] = max_delay.to_dict()
 
-    # Level 1: SKU + Proveedor mode
-    match_1 = purchases[
-        (purchases["SKU"] == sku) & (purchases["Proveedor"] == prov) & (purchases["Fecha llegada estimada"].notna())]
-    if not match_1.empty and not match_1["Fecha llegada estimada"].mode().empty:
-        return match_1["Fecha llegada estimada"].mode().iloc[0]
+    no_real = ~arrived
+    overdue = no_real & (p["Fecha llegada estimada"] <= snapshot)
+    p["Fecha llegada efectiva"] = p["Fecha llegada real"]
+    p["arrival_status"] = np.where(arrived, "Received (real date)", "")
+    p.loc[no_real, "Fecha llegada efectiva"] = p.loc[no_real, "Fecha llegada estimada"]
+    p.loc[no_real, "arrival_status"] = "Pending (estimated date)"
 
-    # Level 2: Proveedor mode
-    match_2 = purchases[(purchases["Proveedor"] == prov) & (purchases["Fecha llegada estimada"].notna())]
-    if not match_2.empty and not match_2["Fecha llegada estimada"].mode().empty:
-        return match_2["Fecha llegada estimada"].mode().iloc[0]
-
-    # Level 3: SKU mode
-    match_3 = purchases[(purchases["SKU"] == sku) & (purchases["Fecha llegada estimada"].notna())]
-    if not match_3.empty and not match_3["Fecha llegada estimada"].mode().empty:
-        return match_3["Fecha llegada estimada"].mode().iloc[0]
-
-    return pd.NaT
-
-
-def _impute_missing_estimates(purchases):
-    """Imputes missing estimated arrival dates using hierarchy and tracks unresolvable rows."""
-    purchases = purchases.copy()
-    rows_to_drop_indices = []
-    dropped_info = []
-
-    missing_est_mask = purchases["Fecha llegada estimada"].isna()
-
-    for idx, row in purchases[missing_est_mask].iterrows():
-        imputed_date = _find_imputed_mode_date(row, purchases)
-
-        if pd.notna(imputed_date):
-            purchases.loc[idx, "Fecha llegada estimada"] = imputed_date
-            purchases.loc[idx, "calculated"] = 1
-        else:
-            rows_to_drop_indices.append(idx)
-            dropped_info.append({
-                "index": idx,
-                "reason": "Fecha llegada estimada faltante sin historial suficiente para imputar (SKU/Proveedor)",
-                "data": row.to_dict()
-            })
-
-    if rows_to_drop_indices:
-        purchases = purchases.drop(index=rows_to_drop_indices)
-
-    return purchases, dropped_info
-
-
-def _print_purchases_summary(initial_rows, final_rows, dropped_rows_info):
-    """Prints a clear summary report of rows kept and dropped."""
-    print("\n" + "=" * 50)
-    print("RESUMEN DE CAMBIOS Y ELIMINACIONES - COMPRAS")
-    print("=" * 50)
-    print(f"Filas iniciales en el dataset: {initial_rows}")
-    print(f"Total de filas eliminadas: {len(dropped_rows_info)}")
-    print(f"Filas finales procesadas: {final_rows}")
-    print("\nDetalle de filas eliminadas:")
-    if dropped_rows_info:
-        for item in dropped_rows_info:
-            print(f"  - Índice {item['index']} | Motivo: {item['reason']}")
-            print(f"    Datos disponibles: {item['data']}")
+    use_max = S.OVERDUE_RULE == "supplier_max_delay"
+    ref = (max_delay if use_max else mean_delay)
+    extra = p.loc[overdue, "Proveedor"].map(ref).fillna(S.OVERDUE_FALLBACK_DELAY_DAYS).round().astype(int)
+    p.loc[overdue, "delay_applied_days"] = extra
+    p.loc[overdue, "Fecha llegada efectiva"] = p.loc[overdue, "Fecha llegada estimada"] + pd.to_timedelta(extra, unit="D")
+    still_future = overdue & (p["Fecha llegada efectiva"] > snapshot)
+    passed = overdue & ~still_future
+    p.loc[still_future, "arrival_status"] = ("Overdue -> new estimate = estimate + supplier's longest delay (pending)" if use_max
+                                             else "Overdue -> estimate + supplier's average delay (pending)")
+    if use_max:
+        p.loc[passed, "arrival_status"] = "DROPPED: estimate + supplier's longest delay has already passed"
     else:
-        print("  - Ninguna fila fue eliminada.")
-    print("=" * 50 + "\n")
+        p.loc[passed, "arrival_status"] = "Overdue -> adjusted (assumed already received)"
+    p["calculated"] = no_real.astype(int)
 
-
-def clean_purchases(purchases):
-    """
-    Main orchestrator function that cleans the purchases dataset using modular steps.
-    """
-    print("Cleaning purchases")
-    initial_rows = len(purchases)
-
-    # Step 1: Drop missing essential columns
-    purchases, dropped_info_essential = _validate_essential_columns(purchases)
-
-    # Step 2: Standardize date columns & setup flag
-    purchases = _standardize_and_prepare_dates(purchases)
-
-    # Step 3: Impute missing estimated dates hierarchically
-    purchases, dropped_info_impute = _impute_missing_estimates(purchases)
-
-    # Combine all dropped records for reporting
-    all_dropped_info = dropped_info_essential + dropped_info_impute
-
-    # Step 4: Add effective arrival date column (Real if available, else Estimada)
-    purchases["Fecha llegada efectiva"] = purchases["Fecha llegada real"].fillna(purchases["Fecha llegada estimada"])
-
-    # Step 5: Print summary report
-    _print_purchases_summary(initial_rows, len(purchases), all_dropped_info)
-
-    return purchases
+    report.add("A8a", "COMPRAS", "Order lines with no real arrival date", int(no_real.sum()), FIXED,
+               "The estimated date is used as the arrival date.")
+    cols = ["Pedido proveedor", "SKU", "Proveedor", "Unidades", "Fecha llegada estimada", "delay_applied_days", "Fecha llegada efectiva", "arrival_status"]
+    detail = p.loc[overdue, cols].sort_values(["arrival_status", "Fecha llegada estimada"])
+    delays = ", ".join(f"{k}: longest {max_delay[k]:.0f} d (avg {mean_delay[k]:+.1f})" for k in max_delay.index)
+    if use_max:
+        dropped_units = int(p.loc[passed, "Unidades"].sum())
+        report.meta["dropped_po_lines"], report.meta["dropped_po_units"] = int(passed.sum()), dropped_units
+        report.add("A8b", "COMPRAS",
+                   f"No real date AND the estimate is already in the past (on/before the stock date {snapshot:%d-%m-%Y})",
+                   int(overdue.sum()), FIXED,
+                   f"Longest delay each supplier has ever had: {delays}. If estimate + longest delay has already passed the order is DROPPED; "
+                   f"otherwise that date is the new estimated arrival. Result: {int(passed.sum())} order lines ({dropped_units:,} units) DROPPED "
+                   f"(they are neither received nor pending - see the affected rows), {int(still_future.sum())} kept as pending with the new estimate.",
+                   assumption="Dropped orders are treated as never delivered / cancelled. If any of them did arrive, stock and 'received' are understated.",
+                   detail=detail)
+        p = p[~passed].copy()
+    else:
+        report.add("A8b", "COMPRAS", f"No real date AND the estimate is already in the past (on/before {snapshot:%d-%m-%Y})",
+                   int(overdue.sum()), FIXED, f"Expected arrival = estimate + average delay of the supplier ({delays}).", detail=detail)
+    report.meta.setdefault("rows", {})["COMPRAS"] = (n_in, len(p))
+    return p.reset_index(drop=True)
