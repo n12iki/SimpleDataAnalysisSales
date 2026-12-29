@@ -7,5 +7,31 @@ services:
     restart: "no"
     ports:
       - "127.0.0.1:6080:6080"   # only reachable from this computer
+    environment:
+      SALES_APP_DATA_DIR: /data
+      SALES_APP_EXPORT_DIR: /exports
+      SALES_APP_LOG_DIR: /logs
+      SALES_APP_EXPORT_HINT: "the 'exports' folder next to docker-compose.yml"
     volumes:
       - ./data:/data            # put your Excel files here
+      - ./exports:/exports      # every export lands here and STAYS after the container stops
+      - ./logs:/logs            # run logs, data-quality logs, failure notes
+
+  # Scheduled weekly run without a screen:   docker compose --profile weekly run --rm weekly
+  weekly:
+    profiles: ["weekly"]
+    build: .
+    image: sales-analysis:latest
+    init: true
+    command: ["python", "/app/run_weekly.py", "--workbook", "auto", "--date", "auto"]
+    env_file:
+      - path: ./alerts.env      # optional: SALES_APP_ALERT_TO, SALES_APP_SMTP_HOST, SALES_APP_ALERT_WEBHOOK ...
+        required: false
+    environment:
+      SALES_APP_DATA_DIR: /data
+      SALES_APP_EXPORT_DIR: /exports
+      SALES_APP_LOG_DIR: /logs
+    volumes:
+      - ./data:/data
+      - ./exports:/exports
+      - ./logs:/logs

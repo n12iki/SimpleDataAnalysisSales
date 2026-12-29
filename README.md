@@ -1,267 +1,104 @@
-# Simple Data Analysis Sales (`SimpleDataAnalysisSales`)
+# Sales & Inventory Analysis
 
-An application for cleaning, processing, and analyzing sales, product, purchase, and stock datasets. It includes an interactive graphical interface (`gui_app.py`), a full end-to-end pipeline script (`all_steps.py`), OS launcher scripts for Windows and Unix-like systems, and Docker container support.
+Tk dashboard (runs natively or in Docker) + a headless weekly job. The original Excel workbook is **never modified**:
+every fix is applied in memory on each run, listed in the **Data Quality** tab, and exportable to Excel.
 
-- **GitHub Repository**: [https://github.com/n12iki/SimpleDataAnalysisSales](https://github.com/n12iki/SimpleDataAnalysisSales)
+## Run it
+**Docker (browser, no Python needed)** - see "Docker" below.  **Without Docker (recommended for the demo - no Docker Desktop needed):**
 
----
+    pip install -r requirements.txt
+    python gui_app.py                                   # window opens; Browse... -> your workbook
+    python gui_app.py --workbook data/EME.xlsx --date 09-11-2025 --autorun
 
-## Table of Contents
+Backup for the demo: keep a short screen recording of the run (Docker Desktop can fail on a presenter's machine).
 
-1. [How Everything Works](#1-how-everything-works)
-2. [Project Structure](#2-project-structure)
-3. [Step-by-Step Setup: Running Python Directly](#3-step-by-step-setup-running-python-directly)
-4. [Step-by-Step Setup: Running with Docker Only](#4-step-by-step-setup-running-with-docker-only)
-5. [Step-by-Step: Preparing Your Data](#5-step-by-step-preparing-your-data)
-6. [Step-by-Step: Running the Application & Pipeline](#6-step-by-step-running-the-application--pipeline)
-7. [Step-by-Step: Creating a Desktop Shortcut (Windows)](#7-step-by-step-creating-a-desktop-shortcut-windows)
-8. [Step-by-Step: Stopping the Application](#8-step-by-step-stopping-the-application)
-9. [Troubleshooting](#9-troubleshooting)
+## Tabs (each has a "What to decide" box and an **Export this tab** button)
+| Tab | What it shows |
+|---|---|
+| Quality | every data issue found, rows affected, what was done, assumptions to confirm; click a row for the full text |
+| Weekly | current vs previous vs last year, **last year x growth** (month-to-date and year-to-date), same figures in **constant euros** (euro-area HICP), charts; **Sales vs Non-sales** comparison (influencers excluded) |
+| Distribution | by market / section / category and by price bucket: full price, special, WELCOME10 |
+| Best / Worst | top 10 **models (Producto + Color)**; worst includes models with stock and no sales; weekly **and** cumulative sell-through; rank worst by weeks of cover or sell-through |
+| Running Low | stock-outs in the next **4** (or 8) weeks, **most urgent first**, in three groups: **Will run out** (has stock, no order lands in the window), **Already out of stock** (0 today, nothing landing) and **Keep watch** (an order lands inside the window - flagged if the SKU is out *before* it lands). Demand = XGBoost forecast or 4-week average; by market |
+| Excess | models with more than 26 weeks of cover (model level) |
+| Proposals | order proposals from derivatives and from XGBoost, a comparison, and sale proposals; **editable** Adjusted units / Approved / Comment grouped by model with sizes (auto-saved) |
+| What-if | revenue and net margin of: no action / accept XGBoost orders / accept XGBoost sale proposals / both |
+| Co-sold | products sold on the same days: clusters, pairs, heatmap, dendrogram |
+| XGB Forecast, SHAP, XGB vs Deriv. | the XGBoost model: forecasts for **next week, in 4, 8 and 14 weeks** (14 = 6 weeks lead time + 8 weeks coverage), also using the co-sold features |
 
----
+### Exports (they stay on disk after the app closes)
+`Export this tab` writes your **selected** view (`Selected - ...` folder) and, automatically, every other option of that tab.
+`Export everything` writes all tabs. Layout:
 
-## 1. How Everything Works
+    exports/week_2025-11-03/<tab>/<option>/<name>.xlsx      tables + a "Charts" sheet with the charts embedded
+    exports/week_2025-11-03/<tab>/<option>/<name> - <chart>.png
 
-The application follows a modular data-processing architecture:
+In Docker, `./exports` and `./logs` are mounted next to `docker-compose.yml`, so files survive the container.
 
-1. **Input Data (`data/`)**:
-   * Raw datasets (products, purchases, sales, and stock) are stored inside the `data/` directory (kept in Git via `data/.gitkeep`).
-2. **Data Cleaning Layer (`cleaning/`)**:
-   * `cleaning/data_cleaning.py`: Shared cleaning utilities, formatting rules, and helper functions used across modules.
-   * `cleaning/product_clean.py`: Cleans and standardizes product records.
-   * `cleaning/purchase_clean.py`: Cleans and standardizes purchase records.
-   * `cleaning/sales_clean.py`: Cleans and standardizes sales transaction records.
-   * `cleaning/stock_clean.py`: Cleans and standardizes stock/inventory records.
-3. **Analysis Layer (`analysis/`)**:
-   * `analysis/sales_analysis.py`: Consumes cleaned datasets to compute metrics, run sales analysis, and generate outputs/reports.
-4. **Execution Entry Points**:
-   * `all_steps.py`: Runs the complete sequence of cleaning and analysis steps automatically from start to finish.
-   * `gui_app.py`: Launches the graphical user interface so you can interact with the pipeline, data, and analysis visually.
-5. **Launcher & Container Helpers**:
-   * **Windows**: `Launch Sales Analysis.bat`, `Stop Sales Analysis.bat`, `Create Desktop Shortcut.bat`, and `Create Desktop Shortcut.ps1` (with icon `assets/sales-analysis.ico`).
-   * **macOS / Linux**: `launch.sh`.
-   * **Docker**: `Dockerfile`, `docker-compose.yml`, `.dockerignore`, `docker/start.sh`, and `docker/fonts.conf`.
+## Weekly scheduled run + alerts (no GUI)
 
----
+    python run_weekly.py --workbook auto --date auto        # newest workbook in data/, last complete week
+    docker compose --profile weekly run --rm weekly
 
-## 2. Project Structure
+Exit code 0 = ok, 2 = finished with partial errors, 1 = failed. On 1 and 2 an alert is sent (e-mail via SMTP and/or a Slack/Teams webhook,
+configured with environment variables or an `alerts.env` file: `SALES_APP_ALERT_TO`, `SALES_APP_SMTP_HOST`, `SALES_APP_SMTP_PORT`,
+`SALES_APP_SMTP_USER`, `SALES_APP_SMTP_PASSWORD`, `SALES_APP_ALERT_WEBHOOK`), `logs/LAST_FAILURE.txt` is written and `logs/last_success.json`
+is updated after every good run (monitor its age to catch a job that did not run at all).
+Schedule: Windows Task Scheduler -> `python C:\path\run_weekly.py` every Monday 07:00; Linux/macOS cron: `0 7 * * 1 cd /path && python run_weekly.py`.
 
-```text
-SimpleDataAnalysisSales/
-├── .dockerignore                  # Files excluded from Docker build context
-├── .gitattributes                 # Git line-ending and file attributes
-├── Create Desktop Shortcut.bat    # Windows wrapper to create a desktop shortcut
-├── Create Desktop Shortcut.ps1    # PowerShell script that builds the shortcut
-├── Dockerfile                     # Instructions to build the Docker image
-├── Launch Sales Analysis.bat      # Windows script to start the application
-├── README.md                      # Project documentation
-├── Stop Sales Analysis.bat        # Windows script to stop the application
-├── all_steps.py                   # Script that runs all pipeline steps in order
-├── analysis/
-│   ├── __init__.py
-│   └── sales_analysis.py          # Core sales analysis and reporting module
-├── assets/
-│   └── sales-analysis.ico         # Windows desktop shortcut icon
-├── cleaning/
-│   ├── __init__.py
-│   ├── data_cleaning.py           # Common cleaning helpers
-│   ├── product_clean.py           # Product data cleaner
-│   ├── purchase_clean.py          # Purchase data cleaner
-│   ├── sales_clean.py             # Sales data cleaner
-│   └── stock_clean.py             # Stock/inventory data cleaner
-├── data/
-│   └── .gitkeep                   # Directory for input/output data files
-├── docker/
-│   ├── fonts.conf                 # Font configuration inside Docker
-│   └── start.sh                   # Startup script inside Docker
-├── docker-compose.yml             # Docker Compose service definition
-├── gui_app.py                     # Graphical User Interface (GUI)
-├── launch.sh                      # Unix/Linux/macOS launch script
-└── requirements.txt               # Python dependencies list
-```
+## Purchase orders that never arrived
+A COMPRAS line with no real arrival date uses its estimate. If that estimate is already in the past, the app looks at the longest delay that
+supplier has ever had: if estimate + longest delay has also passed, the line is **dropped** (neither received nor pending) and listed in the
+Data Quality report (A8b); otherwise estimate + longest delay is its new estimated arrival. (`OVERDUE_RULE` in `settings.py`.)
 
----
+## Rules and assumptions: `settings.py`
+All cleaning decisions are rules there (market aliases, blank market -> ES, tag families, price-mismatch policy, overdue purchase orders),
+not pop-ups. The ones that change the numbers: `PVP_INCLUDES_VAT` / `VAT_RATE` (net revenue is net of 21% IVA), `LEAD_TIME_WEEKS` (6) and
+`COVERAGE_WEEKS` (8) for order proposals, `EXCESS_COVER_WEEKS` (26), the sale scenario (`SALE_DISCOUNT_PCT`, `SALE_PRICE_ELASTICITY`,
+`SALE_MIN_CLEARANCE_PCT_PER_WEEK` - assumptions, not measured), `BASKET_DEFAULT_K`, `BASKET_FEATURES_ENABLED`.
+Inflation data: `reference/hicp_euro_area.csv` (Eurostat euro-area HICP, replaceable - see `reference/README.txt`).
 
-## 3. Step-by-Step Setup: Running Python Directly
+## How it works in production
+See `docs/PRODUCTION_SCHEME.md` (data sources, schedule, human review, failure handling).
 
-Follow these steps if you want to run the Python scripts and GUI directly on your computer without Docker.
+## Tests
 
-### Step 1: Download and Install Git
-1. Go to [https://git-scm.com/](https://git-scm.com/) and download **Git** for your operating system (or download the repository directly from GitHub).
-2. Install Git using the default options and verify it in a terminal:
-   ```bash
-   git --version
-   ```
+    pip install pytest && python -m pytest tests -q        # needs the workbook in data/ or SALES_APP_TEST_WORKBOOK
 
-### Step 2: Download and Install Python 3
-1. Go to [https://www.python.org/downloads/](https://www.python.org/downloads/).
-2. Download and run the latest **Python 3** installer for your OS.
-3. **Important (Windows)**: Check the box **"Add python.exe to PATH"** before clicking **Install Now**.
-4. Verify Python and `pip` are working:
-   ```bash
-   python --version
-   pip --version
-   ```
-   *(On macOS/Linux, use `python3` and `pip3` if `python` is not mapped to Python 3.)*
+## Docker
+**Brand-new computer? Read `START HERE - Install.txt`.** One installer per system sets up Docker (and the virtual
+machine it needs) plus the app, on a machine that has nothing installed:
 
-### Step 3: Clone the GitHub Repository
-1. Open **Command Prompt**, **PowerShell**, or **Terminal**.
-2. Navigate to the folder where you want to store the project, then clone the repository:
-   ```bash
-   git clone https://github.com/n12iki/SimpleDataAnalysisSales.git
-   cd SimpleDataAnalysisSales
-   ```
+| System | Run once | Start later |
+|---|---|---|
+| Windows 10/11 | `Install-Windows.bat` (turns on WSL 2, installs Docker Desktop, may restart once and continues by itself) | Desktop icon / `Launch Sales Analysis.bat` |
+| macOS | `Install-Mac.command` (installs Docker Desktop) | Desktop icon / `Launch Sales Analysis.command` |
+| Linux | `bash Install-Linux.sh` (installs Docker Engine via get.docker.com) | applications menu / `./launch.sh` |
 
-### Step 4: Create and Activate a Python Virtual Environment
-Creating a virtual environment isolates project dependencies from the rest of your system:
+All libraries (Tk, the Python packages, the OpenMP runtime XGBoost needs, fonts, the virtual screen) are installed
+**inside the Docker image** (`Dockerfile`); nothing but Docker is installed on the host. The build fails with a clear
+message if any library is missing.
 
-* **On Windows (Command Prompt)**:
-  ```cmd
-  python -m venv .venv
-  .venv\Scripts\activate.bat
-  ```
-* **On Windows (PowerShell)**:
-  ```powershell
-  python -m venv .venv
-  .venv\Scripts\Activate.ps1
-  ```
-* **On macOS / Linux**:
-  ```bash
-  python3 -m venv .venv
-  source .venv/bin/activate
-  ```
+Already have Docker? Skip the installers: copy your Excel file into `data/` and run the launcher, or open
+http://localhost:6080 and click Browse.... Closing the dashboard stops the container. The container only listens on 127.0.0.1.
+Installer helpers live in `installer/`; install logs are written to `logs/`.
 
-### Step 5: Install Required Python Dependencies
-With `.venv` activated, upgrade `pip` and install everything in `requirements.txt`:
-```bash
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-```
+## XGBoost forecast (folder `model/`)
+Three extra dashboard tabs: **XGBoost Forecast**, **SHAP Values**, **XGBoost vs Derivatives**
+(the original six tabs are unchanged). If `xgboost` is missing the new tabs say so and the rest still works.
 
-### Step 6: Make the Shell Launcher Executable (macOS / Linux Only)
-```bash
-chmod +x launch.sh
-```
+- Predicts units sold per SKU **next week** and **in 8 weeks** (the single week 8 weeks ahead). Forecasts are shown
+  per **SKU** or per **Producto** (sum of its SKUs) - pick the level and the items in each tab.
+- The forecast tab shows the existing derivative forecast next to the XGBoost one.
+- Features: first/second derivative, last weeks' units, influencer mentions (that week + rolling 1-5 weeks), pricing/promo,
+  product context, catalogue, and **season** of the week being predicted. No date is used.
+- The 8-week model also receives the 1-week model's forecast as an input. During training that value is always
+  *out of fold* (from a model that had not seen that week), so it behaves the same as at forecast time.
+- Accuracy is back-tested on the last 8 weeks with a model trained only on earlier data, and compared with the derivative method.
+- SHAP values are computed by XGBoost itself (`pred_contribs`).
 
----
+Command line (also writes `model/outputs/xgboost_results.xlsx` with one tab per table, incl. the weekly influencer table):
 
-## 4. Step-by-Step Setup: Running with Docker Only
+    python -m model.run_model data/EME_Caso_Practico_Datos_1.xlsx --target-date 09-11-2025
 
-Follow these steps if you do **not** want to set up Python or install Python packages locally and only want to run the application inside Docker.
-
-### Step 1: Download and Install Docker
-1. Go to [https://www.docker.com/get-started/](https://www.docker.com/get-started/).
-2. Download and install **Docker Desktop** (for Windows or macOS) or **Docker Engine + Docker Compose** (for Linux).
-3. Launch Docker Desktop and wait until the Docker engine status shows as running.
-4. Verify Docker and Docker Compose in a terminal:
-   ```bash
-   docker --version
-   docker compose version
-   ```
-
-### Step 2: Clone the GitHub Repository
-1. Open a terminal and clone the project from GitHub:
-   ```bash
-   git clone https://github.com/n12iki/SimpleDataAnalysisSales.git
-   cd SimpleDataAnalysisSales
-   ```
-
-### Step 3: Place Your Input Data in `data/`
-1. Copy your input dataset files into the `data/` folder inside `SimpleDataAnalysisSales/` before starting the container so Docker can access them as configured in `docker-compose.yml`.
-
-### Step 4: Build and Start the Docker Container
-1. Run Docker Compose from the `SimpleDataAnalysisSales` root directory (this builds the image using `Dockerfile`, `.dockerignore`, `docker/fonts.conf`, and `docker/start.sh`):
-   ```bash
-   docker compose up --build
-   ```
-2. *(Optional)* To run the container in the background (detached mode):
-   ```bash
-   docker compose up --build -d
-   ```
-3. *(Optional)* To monitor container output logs:
-   ```bash
-   docker compose logs -f
-   ```
-
----
-
-## 5. Step-by-Step: Preparing Your Data
-
-1. Open the `data/` folder inside `SimpleDataAnalysisSales/`.
-2. Copy your raw input files into `data/` (covering products, purchases, sales, and stock as required by the cleaning scripts in `cleaning/`).
-3. Make sure none of the input files are currently open/locked in Excel or another spreadsheet editor before running the cleaning or analysis scripts.
-
----
-
-## 6. Step-by-Step: Running the Application & Pipeline
-
-### Method A: Run the Graphical Interface (`gui_app.py`)
-* **Windows (One-Click)**:
-  1. Double-click **`Launch Sales Analysis.bat`** in File Explorer (or run it from Command Prompt).
-* **macOS / Linux (Shell Script)**:
-  1. In the project root directory, run:
-     ```bash
-     ./launch.sh
-     ```
-* **Any OS (Direct Python Command)**:
-  1. Ensure your virtual environment (`.venv`) is activated.
-  2. Run:
-     ```bash
-     python gui_app.py
-     ```
-
-### Method B: Run the Full Automated Pipeline (`all_steps.py`)
-To execute all cleaning and analysis steps sequentially without opening the GUI:
-1. Open a terminal in `SimpleDataAnalysisSales/` and activate `.venv`.
-2. Run:
-   ```bash
-   python all_steps.py
-   ```
-
-### Method C: Run Individual Cleaning or Analysis Modules
-If you want to run a specific step independently:
-1. Activate `.venv` in `SimpleDataAnalysisSales/`.
-2. Run the desired module:
-   ```bash
-   python cleaning/product_clean.py
-   python cleaning/purchase_clean.py
-   python cleaning/sales_clean.py
-   python cleaning/stock_clean.py
-   python analysis/sales_analysis.py
-   ```
-
----
-
-## 7. Step-by-Step: Creating a Desktop Shortcut (Windows)
-
-1. Open the `SimpleDataAnalysisSales` folder in **File Explorer**.
-2. Double-click **`Create Desktop Shortcut.bat`** (this invokes `Create Desktop Shortcut.ps1` and assigns `assets/sales-analysis.ico`).
-3. A **Sales Analysis** shortcut will appear on your Windows Desktop for one-click launching.
-
----
-
-## 8. Step-by-Step: Stopping the Application
-
-* **Windows (Local)**:
-  * Close the GUI window, or double-click **`Stop Sales Analysis.bat`** to terminate running app processes.
-* **macOS / Linux (Local)**:
-  * Close the GUI window, or press `Ctrl + C` in the terminal where `./launch.sh` or `gui_app.py` is running.
-* **Docker**:
-  * In the `SimpleDataAnalysisSales/` directory, run:
-    ```bash
-    docker compose down
-    ```
-
----
-
-## 9. Troubleshooting
-
-* **`git` or `python` is not recognized**: Reinstall Git or Python 3 and ensure their installation directories are added to your system `PATH` (on Windows, check **"Add python.exe to PATH"** during Python setup).
-* **`ModuleNotFoundError` when running Python scripts**: Make sure your `.venv` virtual environment is activated and re-run `pip install -r requirements.txt`.
-* **PowerShell blocks `.venv\Scripts\Activate.ps1` or `Create Desktop Shortcut.ps1`**: Open PowerShell and allow local scripts for your user account:
-  ```powershell
-  Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
-  ```
-* **Permission denied on `launch.sh` (macOS/Linux)**: Run `chmod +x launch.sh` and execute `./launch.sh` again.
-* **File not found or permission denied on data files**: Verify your datasets are inside `data/` and are not currently open in Excel or another program.
-* **Docker build or startup issues**: Ensure Docker Desktop / Docker Engine is running, then inspect `docker-compose.yml`, `Dockerfile`, `docker/start.sh`, and `docker/fonts.conf`.
+Settings (horizons, features, hyper-parameters, back-test length) are in `model/config.py`.

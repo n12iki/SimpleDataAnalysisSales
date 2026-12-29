@@ -1,0 +1,9 @@
+# Only used automatically on Linux systems with SELinux enforcing (Fedora, RHEL, CentOS...).
+# Without this, SELinux blocks the container from reading/writing the shared data/exports/logs folders.
+services:
+  sales-analysis:
+    security_opt:
+      - label=disable
+  weekly:
+    security_opt:
+      - label=disable

@@ -9,3 +9,16 @@ assets
 *.bat
 *.ps1
 *.zip
+*.command
+
+# installer / launcher files only matter on the host computer, not inside the image
+# (NOTE: do not add *.txt here - requirements.txt must reach the build)
+START HERE*
+installer
+launch.sh
+stop.sh
+Install-Linux.sh
+
+exports/
+logs/
+*.pkl
